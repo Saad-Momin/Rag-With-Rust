@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAG Ingestion Dashboard</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen">
+<header class="bg-slate-900 text-white">
+  <div class="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
+    <h1 class="text-lg font-semibold">RAG Ingestion Worker</h1>
+    <span id="badge" class="text-xs px-2 py-1 rounded-full bg-slate-700">connecting…</span>
+  </div>
+</header>
+
+<main class="max-w-6xl mx-auto px-4 py-6">
+  <nav class="flex gap-1 border-b border-slate-200 mb-6" id="tabs">
+    <button data-tab="ingest" class="tab px-4 py-2 text-sm font-medium">Ingest &amp; Upload</button>
+    <button data-tab="dlq" class="tab px-4 py-2 text-sm font-medium">Failed Docs (DLQ) <span id="dlqCount" class="ml-1 text-xs bg-red-100 text-red-700 rounded-full px-2 hidden"></span></button>
+    <button data-tab="search" class="tab px-4 py-2 text-sm font-medium">Test Search</button>
+  </nav>
+
+  <!-- INGEST -->
+  <section id="tab-ingest" class="space-y-6">
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4" id="cards"></div>
+
+    <div class="grid md:grid-cols-3 gap-6">
+      <div class="md:col-span-2 bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="font-semibold">Upload documents</h2>
+          <button id="scanBtn" class="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm px-4 py-2 rounded-lg">Run Scan</button>
+        </div>
+        <div id="drop" class="border-2 border-dashed border-slate-300 rounded-xl p-10 text-center cursor-pointer hover:border-indigo-400 transition">
+          <p class="text-slate-600">Drag &amp; drop files here, or <span class="text-indigo-600 underline">browse</span></p>
+          <p class="text-xs text-slate-400 mt-1">PDF, HTML, .eml, .txt, .md</p>
+          <input id="file" type="file" multiple class="hidden" accept=".pdf,.html,.htm,.eml,.txt,.md,.markdown">
+        </div>
+        <p id="uploadMsg" class="text-sm mt-3 text-slate-600"></p>
+      </div>
+      <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+        <h2 class="font-semibold mb-3">Recent log</h2>
+        <ul id="logs" class="text-xs font-mono space-y-1 max-h-72 overflow-auto text-slate-600"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- DLQ -->
+  <section id="tab-dlq" class="hidden">
+    <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+      <table class="w-full text-sm">
+        <thead class="bg-slate-100 text-left text-slate-600">
+          <tr><th class="px-4 py-2">Document</th><th class="px-4 py-2">Type</th><th class="px-4 py-2">Stage</th><th class="px-4 py-2">Error</th><th class="px-4 py-2">When</th></tr>
+        </thead>
+        <tbody id="dlqBody"></tbody>
+      </table>
+      <p id="dlqEmpty" class="p-6 text-center text-slate-400 text-sm hidden">No failed documents 🎉</p>
+    </div>
+  </section>
+
+  <!-- SEARCH -->
+  <section id="tab-search" class="hidden space-y-4">
+    <form id="searchForm" class="flex gap-2">
+      <input id="q" class="flex-1 border border-slate-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-400" placeholder="Ask something about your documents…">
+      <select id="k" class="border border-slate-300 rounded-lg px-2">
+        <option>3</option><option selected>5</option><option>10</option><option>20</option>
+      </select>
+      <button class="bg-indigo-600 hover:bg-indigo-700 text-white px-5 rounded-lg">Search</button>
+    </form>
+    <p id="searchMsg" class="text-sm text-slate-500"></p>
+    <div id="results" class="space-y-3"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---- tabs
+function showTab(name) {
+  for (const t of ['ingest', 'dlq', 'search']) $('tab-' + t).classList.toggle('hidden', t !== name);
+  document.querySelectorAll('.tab').forEach(b => {
+    const on = b.dataset.tab === name;
+    b.className = 'tab px-4 py-2 text-sm font-medium border-b-2 -mb-px ' +
+      (on ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-slate-500 hover:text-slate-800');
+  });
+  if (name === 'dlq') loadDlq();
+}
+$('tabs').addEventListener('click', e => { const b = e.target.closest('.tab'); if (b) showTab(b.dataset.tab); });
+
+// ---- status polling
+const CARDS = [
+  ['docs_ingested', 'Ingested'], ['docs_skipped', 'Skipped (unchanged)'], ['docs_parsed', 'Parsed'], ['docs_failed', 'Failed'],
+  ['chunks_parsed', 'Chunks parsed'], ['chunks_embedded', 'Chunks embedded'], ['chunks_stored', 'Chunks stored'], ['last_run_elapsed_ms', 'Elapsed'],
+];
+$('cards').innerHTML = CARDS.map(([k, l]) =>
+  `<div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4"><div class="text-xs text-slate-500">${l}</div><div id="c_${k}" class="text-2xl font-semibold mt-1">–</div></div>`).join('');
+
+let lastFailed = -1;
+async function poll() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    for (const [k] of CARDS) {
+      $('c_' + k).textContent = k === 'last_run_elapsed_ms' ? (s[k] / 1000).toFixed(1) + ' s' : s[k].toLocaleString();
+    }
+    $('c_docs_failed').className = 'text-2xl font-semibold mt-1 ' + (s.docs_failed ? 'text-red-600' : '');
+    $('badge').textContent = s.is_running ? 'running…' : 'idle';
+    $('badge').className = 'text-xs px-2 py-1 rounded-full ' + (s.is_running ? 'bg-amber-500 text-black animate-pulse' : 'bg-emerald-600');
+    $('scanBtn').disabled = s.is_running;
+    $('logs').innerHTML = s.logs.map(l => `<li>${esc(l)}</li>`).join('') || '<li class="text-slate-400">No activity yet</li>';
+    if (s.docs_failed !== lastFailed) { lastFailed = s.docs_failed; refreshDlqCount(); }
+  } catch {
+    $('badge').textContent = 'offline'; $('badge').className = 'text-xs px-2 py-1 rounded-full bg-red-600';
+  }
+}
+setInterval(poll, 1500); poll();
+
+// ---- scan + upload
+$('scanBtn').onclick = async () => {
+  const r = await (await fetch('/api/ingest', { method: 'POST' })).json();
+  $('uploadMsg').textContent = r.started ? 'Scan started.' : 'A run is already in progress; another scan is queued.';
+  poll();
+};
+
+async function upload(files) {
+  if (!files.length) return;
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f, f.name);
+  $('uploadMsg').textContent = `Uploading ${files.length} file(s)…`;
+  try {
+    const res = await fetch('/api/upload', { method: 'POST', body: fd });
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.error || res.statusText);
+    let m = `Saved ${r.saved.length} file(s).` + (r.ingest_started ? ' Ingestion started.' : r.ingest_queued ? ' Ingestion queued after current run.' : '');
+    if (r.rejected.length) m += ` Rejected (unsupported): ${r.rejected.join(', ')}.`;
+    $('uploadMsg').textContent = m;
+  } catch (e) { $('uploadMsg').textContent = 'Upload failed: ' + e.message; }
+  poll();
+}
+const drop = $('drop');
+drop.onclick = () => $('file').click();
+$('file').onchange = e => { upload([...e.target.files]); e.target.value = ''; };
+['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('border-indigo-500', 'bg-indigo-50'); }));
+['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('border-indigo-500', 'bg-indigo-50'); }));
+drop.addEventListener('drop', e => upload([...e.dataTransfer.files]));
+
+// ---- DLQ
+async function refreshDlqCount() {
+  try {
+    const rows = await (await fetch('/api/dlq')).json();
+    $('dlqCount').textContent = rows.length; $('dlqCount').classList.toggle('hidden', !rows.length);
+    return rows;
+  } catch { return []; }
+}
+async function loadDlq() {
+  const rows = await refreshDlqCount();
+  $('dlqEmpty').classList.toggle('hidden', rows.length > 0);
+  $('dlqBody').innerHTML = rows.map(r => `<tr class="border-t border-slate-100 align-top">
+    <td class="px-4 py-2 font-mono text-xs break-all">${esc(r.source_id)}</td>
+    <td class="px-4 py-2">${esc(r.doc_type)}</td>
+    <td class="px-4 py-2">${esc(r.stage)}</td>
+    <td class="px-4 py-2 text-red-700">${esc(r.error)}</td>
+    <td class="px-4 py-2 text-slate-500 whitespace-nowrap">${new Date(r.timestamp * 1000).toLocaleString()}</td></tr>`).join('');
+}
+
+// ---- search
+$('searchForm').onsubmit = async e => {
+  e.preventDefault();
+  const query = $('q').value.trim(); if (!query) return;
+  $('searchMsg').textContent = 'Searching…'; $('results').innerHTML = '';
+  try {
+    const res = await fetch('/api/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, top_k: +$('k').value }) });
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.error || res.statusText);
+    $('searchMsg').textContent = `${r.results.length} result(s)`;
+    $('results').innerHTML = r.results.map(h => `<article class="bg-white rounded-xl shadow-sm border border-slate-200 p-4">
+      <div class="flex items-center justify-between text-xs mb-2">
+        <span class="font-mono text-indigo-700 break-all">${esc(h.source_id)} <span class="text-slate-400">#${h.chunk_index} · ${esc(h.doc_type)}</span></span>
+        <span class="bg-emerald-100 text-emerald-700 rounded-full px-2 py-0.5 font-medium">score ${h.score.toFixed(4)}</span>
+      </div>
+      <p class="text-sm whitespace-pre-wrap">${esc(h.text)}</p></article>`).join('');
+  } catch (err) { $('searchMsg').textContent = 'Search failed: ' + err.message; }
+};
+
+showTab('ingest');
+</script>
+</body>
+</html>

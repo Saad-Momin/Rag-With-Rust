@@ -1,0 +1,6 @@
+/target
+/data
+ingest_state.json
+failed_docs.jsonl
+.env
+
